@@ -25,6 +25,10 @@ const DNSIP = "127.0.0.54"
 var Domains = []string{"cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com"}
 var DefaultResolvers = []string{"https://dns.dns-ai.ru/dns-query", "tls://dns.dns-ai.ru"}
 
+// These exits are operated with the service and accept all three Antigravity names.
+// Keep them in one order so a session does not switch country or IP every 45 seconds.
+var DefaultRelays = []string{"31.77.116.42", "31.77.116.140", "31.77.124.191"}
+
 func Target(host string) bool {
 	for _, d := range Domains {
 		if host == d {
@@ -34,20 +38,25 @@ func Target(host string) bool {
 	return false
 }
 
-type cached struct {
-	IPs   []net.IP
-	Until time.Time
-}
 type Router struct {
 	Resolvers []string
+	Relays    []string
 	Log       func(string)
 	mu        sync.Mutex
-	cache     map[string]cached
+	selectMu  sync.Mutex
+	selected  net.IP
+	checkedAt time.Time
 	http      *http.Client
 }
 
 func New(resolvers []string, log func(string)) *Router {
-	return &Router{Resolvers: resolvers, Log: log, cache: map[string]cached{}, http: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, MaxIdleConns: 8, IdleConnTimeout: 60 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return NewWithRelays(resolvers, DefaultRelays, log)
+}
+func NewWithRelays(resolvers, relays []string, log func(string)) *Router {
+	if relays == nil {
+		relays = DefaultRelays
+	}
+	return &Router{Resolvers: resolvers, Relays: relays, Log: log, http: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, MaxIdleConns: 8, IdleConnTimeout: 60 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func public(ip net.IP) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast()
@@ -123,12 +132,6 @@ func query(ctx context.Context, client *http.Client, server, host string) ([]net
 	return ips, nil
 }
 func (r *Router) candidates(ctx context.Context, host string) []net.IP {
-	r.mu.Lock()
-	cached := r.cache[host]
-	r.mu.Unlock()
-	if time.Now().Before(cached.Until) {
-		return cached.IPs
-	}
 	type answer struct {
 		IPs []net.IP
 		Ref bool
@@ -171,6 +174,9 @@ collect:
 			}
 		}
 	}
+	if len(reference) == 0 {
+		return nil // Without a reference answer, a provider IP could be an ordinary Google exit.
+	}
 
 	refs := map[string]bool{}
 	for _, ip := range reference {
@@ -188,12 +194,95 @@ collect:
 	if len(substituted) > 0 {
 		return substituted
 	}
-	if len(providers) > 0 {
-		return providers
-	}
-	return reference
-
+	return nil // An ordinary Google address is not a working regional relay.
 }
+
+func relayIPs(configured []string, discovered []net.IP) []net.IP {
+	seen := map[string]bool{}
+	var result []net.IP
+	add := func(ip net.IP) {
+		if !public(ip) || seen[ip.String()] {
+			return
+		}
+		seen[ip.String()] = true
+		result = append(result, ip)
+	}
+	for _, value := range configured {
+		add(net.ParseIP(value))
+	}
+	for _, ip := range discovered {
+		add(ip)
+	}
+	return result
+}
+
+// Verify the same exit for every Antigravity backend before selecting it.
+// A successful TCP handshake to just one hostname is not enough for the agent.
+func probeRelay(ctx context.Context, ip net.IP) error {
+	check, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	results := make(chan error, len(Domains))
+	for _, host := range Domains {
+		go func(host string) {
+			d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
+			conn, err := d.DialContext(check, "tcp", net.JoinHostPort(ip.String(), "443"))
+			if err == nil {
+				conn.Close()
+			}
+			results <- err
+		}(host)
+	}
+	for range Domains {
+		select {
+		case err := <-results:
+			if err != nil {
+				return err
+			}
+		case <-check.Done():
+			return check.Err()
+		}
+	}
+	return nil
+}
+
+func dialRelay(ctx context.Context, ip net.IP) (net.Conn, error) {
+	return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+}
+
+func (r *Router) trySelected(ctx context.Context) (net.Conn, error) {
+	r.mu.Lock()
+	ip := append(net.IP(nil), r.selected...)
+	checkedAt := r.checkedAt
+	r.mu.Unlock()
+	if ip == nil {
+		return nil, errors.New("маршрут не выбран")
+	}
+	if time.Since(checkedAt) >= time.Minute {
+		if err := probeRelay(ctx, ip); err != nil {
+			r.mu.Lock()
+			if r.selected.Equal(ip) {
+				r.selected = nil
+			}
+			r.mu.Unlock()
+			return nil, err
+		}
+		r.mu.Lock()
+		if r.selected.Equal(ip) {
+			r.checkedAt = time.Now()
+		}
+		r.mu.Unlock()
+	}
+	conn, err := dialRelay(ctx, ip)
+	if err != nil {
+		r.mu.Lock()
+		if r.selected.Equal(ip) {
+			r.selected = nil
+		}
+		r.mu.Unlock()
+	}
+	return conn, err
+}
+
 func (r *Router) Dial(ctx context.Context, host string) (net.Conn, error) {
 	if !Target(host) {
 		ips, e := net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -211,85 +300,41 @@ func (r *Router) Dial(ctx context.Context, host string) (net.Conn, error) {
 		}
 		return nil, errors.New("адрес недоступен")
 	}
-	r.mu.Lock()
-	entry := r.cache[host]
-	r.mu.Unlock()
-	if time.Now().Before(entry.Until) && len(entry.IPs) > 0 {
-		c, e := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(entry.IPs[0].String(), "443"))
-		if e == nil {
-			return c, nil
-		}
-		r.mu.Lock()
-		delete(r.cache, host)
-		r.mu.Unlock()
+	if conn, err := r.trySelected(ctx); err == nil {
+		return conn, nil
 	}
-	ips := r.candidates(ctx, host)
-	if len(ips) == 0 {
-		return nil, errors.New("не найдены сетевые маршруты")
+	r.selectMu.Lock()
+	defer r.selectMu.Unlock()
+	if conn, err := r.trySelected(ctx); err == nil {
+		return conn, nil
 	}
-	// Probe all candidates concurrently, with real hostname certificate verification.
-	type tested struct {
-		IP  net.IP
-		Err error
-	}
-	done := make(chan tested, len(ips))
-	for _, ip := range ips {
-		go func(ip net.IP) {
-			d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 4 * time.Second}, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
-			c, e := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-			if e == nil {
-				c.Close()
+	try := func(ips []net.IP) (net.Conn, bool) {
+		for _, ip := range ips {
+			if err := probeRelay(ctx, ip); err != nil {
+				continue
 			}
-			done <- tested{ip, e}
-		}(ip)
-	}
-	var errs []string
-	for range ips {
-		select {
-		case t := <-done:
-			if t.Err == nil {
-				c, e := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(t.IP.String(), "443"))
-				if e == nil {
-					r.mu.Lock()
-					r.cache[host] = cached{[]net.IP{t.IP}, time.Now().Add(45 * time.Second)}
-					r.mu.Unlock()
-					return c, nil
-				}
-			} else {
-				errs = append(errs, t.Err.Error())
+			conn, err := dialRelay(ctx, ip)
+			if err != nil {
+				continue
 			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	// A working direct route remains a fallback outside restricted regions.
-	reference, _ := query(ctx, r.http, "https://dns.google/dns-query", host)
-	for _, ip := range reference {
-		already := false
-		for _, old := range ips {
-			if ip.Equal(old) {
-				already = true
-				break
+			r.mu.Lock()
+			r.selected = append(net.IP(nil), ip...)
+			r.checkedAt = time.Now()
+			r.mu.Unlock()
+			if r.Log != nil {
+				r.Log("Маршрут Antigravity выбран: " + ip.String())
 			}
+			return conn, true
 		}
-		if already {
-			continue
-		}
-		d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
-		probe, e := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-		if e != nil {
-			continue
-		}
-		probe.Close()
-		c, e := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-		if e == nil {
-			return c, nil
-		}
+		return nil, false
 	}
-	r.mu.Lock()
-	delete(r.cache, host)
-	r.mu.Unlock()
-	return nil, fmt.Errorf("маршрут %s недоступен (%d попыток)", host, len(errs))
+	if conn, ok := try(relayIPs(r.Relays, nil)); ok {
+		return conn, nil
+	}
+	if conn, ok := try(relayIPs(nil, r.candidates(ctx, host))); ok {
+		return conn, nil
+	}
+	return nil, fmt.Errorf("защищённый маршрут %s недоступен; прямой адрес Google не используется", host)
 }
 func tunnel(a net.Conn, br io.Reader, b net.Conn) {
 	defer a.Close()

@@ -128,7 +128,10 @@ func installService() error {
 	if e = systemctl("daemon-reload"); e != nil {
 		return e
 	}
-	return systemctl("enable", "--now", "privetantigravity.service")
+	if e = systemctl("enable", "privetantigravity.service"); e != nil {
+		return e
+	}
+	return systemctl("restart", "privetantigravity.service")
 }
 func runUI() {
 	in := bufio.NewScanner(os.Stdin)

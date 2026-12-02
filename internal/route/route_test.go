@@ -93,3 +93,17 @@ func TestProxyRejectsOtherPorts(t *testing.T) {
 		t.Fatal(line, e)
 	}
 }
+
+func TestRelayIPsKeepConfiguredOrderAndRejectPrivate(t *testing.T) {
+	ips := relayIPs([]string{"127.0.0.1", "31.77.116.42", "31.77.116.42", "bad-ip", "31.77.116.140"},
+		[]net.IP{net.ParseIP("31.77.116.140"), net.ParseIP("31.77.124.191"), net.ParseIP("10.0.0.1")})
+	want := []string{"31.77.116.42", "31.77.116.140", "31.77.124.191"}
+	if len(ips) != len(want) {
+		t.Fatalf("got %v, want %v", ips, want)
+	}
+	for i, ip := range ips {
+		if ip.String() != want[i] {
+			t.Fatalf("got %v, want %v", ips, want)
+		}
+	}
+}

@@ -15,11 +15,12 @@ import (
 	"privetantigravity/internal/route"
 )
 
-const version = "0.1.0-beta"
+const version = "0.1.1-beta"
 
 type Config struct {
 	Roots     []string `json:"roots"`
 	Resolvers []string `json:"resolvers"`
+	Relays    []string `json:"relays,omitempty"`
 	Watch     bool     `json:"watch"`
 }
 
@@ -85,7 +86,7 @@ func daemon(ctx context.Context, ready func() error) error {
 	}
 	defer proxy.Close()
 	c := readConfig()
-	router := route.New(c.Resolvers, report)
+	router := route.NewWithRelays(c.Resolvers, c.Relays, report)
 	if e = platformListeners(ctx, router); e != nil {
 		return e
 	}
@@ -131,7 +132,8 @@ func daemon(ctx context.Context, ready func() error) error {
 	}
 }
 func diagnostic(report func(string)) {
-	router := route.New(readConfig().Resolvers, report)
+	c := readConfig()
+	router := route.NewWithRelays(c.Resolvers, c.Relays, report)
 	for _, host := range route.Domains {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		start := time.Now()
